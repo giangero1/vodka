@@ -248,10 +248,15 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   const isNrChild = [
     'neural_rendering_scale',
+    'neural_rendering_passes',
+    'neural_rendering_preset',
     'neural_rendering_style',
     'neural_rendering_strength',
-    'neural_rendering_detail',
-    'neural_rendering_preset',
+    'neural_rendering_intensity',
+    'neural_rendering_local_structure',
+    'neural_rendering_local_tone',
+    'neural_rendering_skin_structure',
+    'neural_rendering_auto_mask',
   ].includes(key)
   if (key === 'neural_rendering' || isNrChild) {
     // A stale preference must always be switchable off. The runtime checks
