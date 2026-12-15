@@ -290,22 +290,6 @@ pub fn strength() -> f32 {
     f32::from_bits(ASKED_STRENGTH.load(Relaxed))
 }
 
-/// `DLSSNR.LocalStructureStrength`: fine surface detail / micro-contrast
-/// enhancement (0.0 to 1.0; skin structure follows automatically at -1.0).
-pub const DETAILS: [f32; 5] = [1.0, 0.75, 0.5, 0.25, 0.0];
-
-pub fn ask_detail(detail: Option<f64>) {
-    let bits = detail
-        .filter(|v| v.is_finite())
-        .map_or(1.0, |v| nearest_from(&DETAILS, v as f32))
-        .to_bits();
-    ASKED_DETAIL.store(bits, Relaxed);
-}
-
-pub fn detail() -> f32 {
-    f32::from_bits(ASKED_DETAIL.load(Relaxed))
-}
-
 /// `DLSSNR.Hint.Render.Preset`: 0 auto (runtime default), 1 A (main), 2 B (fast).
 pub const PRESET_AUTO: u32 = 0;
 pub const PRESET_A: u32 = 1;
