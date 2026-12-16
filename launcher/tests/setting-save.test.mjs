@@ -302,6 +302,25 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
   }
   assert.equal(titleSwitchOff.neural_rendering, 'off')
   assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%', '25%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_passes.map(o => o.value), ['default', '2x', '3x'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_preset.map(o => o.value), ['default', 'A', 'B'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_style.map(o => o.value), ['default', 'standard', 'cinematic'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_strength.map(o => o.value), ['default', '80%', '60%', '40%', '20%'])
+  for (const child of [
+    'neural_rendering_passes',
+    'neural_rendering_preset',
+    'neural_rendering_style',
+    'neural_rendering_strength',
+    'neural_rendering_intensity',
+    'neural_rendering_local_structure',
+    'neural_rendering_local_tone',
+    'neural_rendering_skin_structure',
+    'neural_rendering_auto_mask',
+  ]) {
+    assert.equal(dim(rtx, { upscaler: 'dlss' })(child), true, child)
+    assert.equal(dim(rtx, { upscaler: 'dlss', neural_rendering: 'on' })(child), false, child)
+    assert.equal(dim(rtx, { upscaler: 'off', neural_rendering: 'on' })(child), true, child)
+  }
   const app = launcher(rtx, { neural_rendering: 'on' })
   app.saveTitleSetting('neural_rendering_scale', '25%')
   assert.deepEqual(app.batch, { neural_rendering_scale: '25%' })

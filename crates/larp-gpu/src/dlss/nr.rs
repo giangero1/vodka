@@ -92,10 +92,21 @@ const GIVE_UP_AFTER: u32 = 8;
 // identify a specific activation, so a late probe cannot undo an F10 edit.
 const PENDING: u64 = 1;
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static ASKED_PASSES: AtomicU32 = AtomicU32::new(1);
+static ASKED_STYLE: AtomicU32 = AtomicU32::new(STYLE_NATURAL);
+static ASKED_STRENGTH: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static ASKED_PRESET: AtomicU32 = AtomicU32::new(PRESET_AUTO);
+static ASKED_INTENSITY: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.intensity.to_bits());
+static ASKED_LOCAL_STRUCTURE: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.local_structure.to_bits());
+static ASKED_LOCAL_TONE: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.local_tone.to_bits());
+static ASKED_SKIN_STRUCTURE: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.skin_structure.to_bits());
+static ASKED_AUTO_MASK: AtomicBool = AtomicBool::new(Tuning::DEFAULT.auto_mask);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
 static ACTIVE_SCALE: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_PRESET: AtomicU32 = AtomicU32::new(PRESET_AUTO);
+static ACTIVE_LOCAL_STRUCTURE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
@@ -156,21 +167,171 @@ pub fn scale() -> f32 {
     f32::from_bits(ASKED_SCALE.load(Relaxed))
 }
 
-/// Keep using the current feature while a sequence of scale edits settles.
-struct Resolution {
-    applied: f32,
-    pending: Option<(f32, Instant)>,
+/// `DLSSNR.Style`: 0 standard, 1 natural (default — preserves authored tone
+/// and avoids artificial shadow darkening), 2 cinematic.
+pub const STYLE_STANDARD: u32 = 0;
+pub const STYLE_NATURAL: u32 = 1;
+pub const STYLE_CINEMATIC: u32 = 2;
+
+/// Number of chained neural rendering passes (1 to 3, default 1).
+/// Each pass gets its own NGX feature instance so temporal history stays isolated.
+pub fn ask_passes(value: Option<f64>) {
+    let count = value
+        .filter(|v| v.is_finite())
+        .map_or(1, |v| (v.round() as i64).clamp(1, 3) as u32);
+    ASKED_PASSES.store(count, Relaxed);
 }
 
-impl Resolution {
-    fn new(applied: f32) -> Self {
+pub fn passes() -> u32 {
+    ASKED_PASSES.load(Relaxed).clamp(1, 3)
+}
+
+/// Model look/style (`DLSSNR.Style`): 0 Standard, 1 Natural (default), 2 Cinematic.
+pub fn ask_style(value: Option<f64>) {
+    let style = value
+        .filter(|v| v.is_finite())
+        .map_or(Tuning::DEFAULT.style, |v| (v.round() as i64).clamp(0, 2) as u32);
+    ASKED_STYLE.store(style, Relaxed);
+}
+
+/// Overall neural rendering blend strength (`DLSSNR.Intensity`): 0.0 to 1.5, default 1.0.
+pub fn ask_intensity(value: Option<f64>) {
+    let clamped = value
+        .filter(|v| v.is_finite())
+        .map_or(Tuning::DEFAULT.intensity, |v| (v as f32).clamp(0.0, 1.5));
+    ASKED_INTENSITY.store(clamped.to_bits(), Relaxed);
+}
+
+/// Local detail / structure enhancement (`DLSSNR.LocalStructureStrength`): 0.0 to 1.5, default 1.0.
+pub fn ask_local_structure(value: Option<f64>) {
+    let clamped = value
+        .filter(|v| v.is_finite())
+        .map_or(Tuning::DEFAULT.local_structure, |v| (v as f32).clamp(0.0, 1.5));
+    ASKED_LOCAL_STRUCTURE.store(clamped.to_bits(), Relaxed);
+}
+
+pub fn local_structure() -> f32 {
+    f32::from_bits(ASKED_LOCAL_STRUCTURE.load(Relaxed))
+}
+
+/// Local contrast / tone mapping strength (`DLSSNR.LocalToneStrength`): 0.0 to 1.0, default 0.0.
+pub fn ask_local_tone(value: Option<f64>) {
+    let clamped = value
+        .filter(|v| v.is_finite())
+        .map_or(Tuning::DEFAULT.local_tone, |v| (v as f32).clamp(0.0, 1.0));
+    ASKED_LOCAL_TONE.store(clamped.to_bits(), Relaxed);
+}
+
+/// Skin detail strength (`DLSSNR.SkinStructureStrength`): negative (`-1.0`) for model auto,
+/// or 0.0 to 1.0 for an explicit override.
+pub fn ask_skin_structure(value: Option<f64>) {
+    let clamped = match value.filter(|v| v.is_finite()) {
+        Some(v) if v >= 0.0 => (v as f32).clamp(0.0, 1.0),
+        _ => Tuning::DEFAULT.skin_structure,
+    };
+    ASKED_SKIN_STRUCTURE.store(clamped.to_bits(), Relaxed);
+}
+
+/// Automatic character/foreground mask (`DLSSNR.UseAutoMask`), default true.
+pub fn ask_auto_mask(on: Option<bool>) {
+    ASKED_AUTO_MASK.store(on.unwrap_or(Tuning::DEFAULT.auto_mask), Relaxed);
+}
+
+fn tuning_for(preset: u32, local_structure: f32) -> Tuning {
+    Tuning {
+        preset,
+        style: ASKED_STYLE.load(Relaxed).min(2),
+        intensity: f32::from_bits(ASKED_INTENSITY.load(Relaxed)),
+        local_structure,
+        local_tone: f32::from_bits(ASKED_LOCAL_TONE.load(Relaxed)),
+        skin_structure: f32::from_bits(ASKED_SKIN_STRUCTURE.load(Relaxed)),
+        auto_mask: ASKED_AUTO_MASK.load(Relaxed),
+    }
+}
+
+#[cfg(test)]
+fn current_tuning() -> Tuning {
+    tuning_for(preset(), local_structure())
+}
+
+pub fn style() -> u32 {
+    ASKED_STYLE.load(Relaxed)
+}
+
+fn style_name(style: u32) -> &'static str {
+    match style {
+        STYLE_STANDARD => "standard",
+        STYLE_CINEMATIC => "cinematic",
+        _ => "natural",
+    }
+}
+
+/// Blend strength between original picture and neural output in linear light.
+pub const STRENGTHS: [f32; 5] = [1.0, 0.8, 0.6, 0.4, 0.2];
+
+fn nearest_from(values: &[f32], v: f32) -> f32 {
+    let mut best = values[0];
+    for &s in values {
+        if (s - v).abs() < (best - v).abs() {
+            best = s;
+        }
+    }
+    best
+}
+
+pub fn ask_strength(strength: Option<f64>) {
+    let bits = strength
+        .filter(|v| v.is_finite())
+        .map_or(1.0, |v| nearest_from(&STRENGTHS, v as f32))
+        .to_bits();
+    ASKED_STRENGTH.store(bits, Relaxed);
+}
+
+pub fn strength() -> f32 {
+    f32::from_bits(ASKED_STRENGTH.load(Relaxed))
+}
+
+/// `DLSSNR.Hint.Render.Preset`: 0 auto (runtime default), 1 A (main), 2 B (fast).
+pub const PRESET_AUTO: u32 = 0;
+pub const PRESET_A: u32 = 1;
+pub const PRESET_B: u32 = 2;
+
+pub fn ask_preset(preset: Option<u32>) {
+    let v = match preset {
+        Some(PRESET_A) => PRESET_A,
+        Some(PRESET_B) => PRESET_B,
+        _ => PRESET_AUTO,
+    };
+    ASKED_PRESET.store(v, Relaxed);
+}
+
+pub fn preset() -> u32 {
+    ASKED_PRESET.load(Relaxed)
+}
+
+fn preset_name(preset: u32) -> &'static str {
+    match preset {
+        PRESET_A => "A",
+        PRESET_B => "B",
+        _ => "auto",
+    }
+}
+
+/// Keep using the current feature while a sequence of rebuild-triggering edits settles.
+struct Debounced<T> {
+    applied: T,
+    pending: Option<(T, Instant)>,
+}
+
+impl<T: Copy + PartialEq> Debounced<T> {
+    fn new(applied: T) -> Self {
         Self {
             applied,
             pending: None,
         }
     }
 
-    fn update(&mut self, requested: f32, now: Instant) -> f32 {
+    fn update(&mut self, requested: T, now: Instant) -> T {
         const DEBOUNCE: Duration = Duration::from_millis(250);
         match self.pending {
             _ if requested == self.applied => self.pending = None,
@@ -185,6 +346,8 @@ impl Resolution {
         self.applied
     }
 }
+
+type Resolution = Debounced<f32>;
 
 /// The model's working size for a picture of `size` at `scale`: even, and
 /// at least 64 pixels a side (the picture's own size at a scale of 1).
@@ -210,8 +373,8 @@ struct Tuning {
 
 impl Tuning {
     const DEFAULT: Tuning = Tuning {
-        preset: 0,
-        style: 0,
+        preset: PRESET_AUTO,
+        style: STYLE_NATURAL,
         intensity: 1.0,
         local_structure: 1.0,
         local_tone: 0.0,
@@ -261,14 +424,23 @@ pub fn status() -> String {
     if applied == 0.0 {
         return "Waiting for depth and motion vectors from DLSS, FSR or XeSS.".into();
     }
-    let mut text = format!("Active at {}.", scale_name(applied));
-    let requested = scale();
-    if requested != applied {
-        text.push_str(&format!(" Pending {}.", scale_name(requested)));
+    let mut text = format!(
+        "Active: {:.0}%, {}, {}, {:.0}% strength.",
+        applied.min(1.0) * 100.0,
+        style_name(style()),
+        preset_name(ACTIVE_PRESET.load(Relaxed)),
+        strength().clamp(0.0, 1.0) * 100.0,
+    );
+    let pending_rebuild = scale() != applied
+        || preset() != ACTIVE_PRESET.load(Relaxed)
+        || local_structure().to_bits() != ACTIVE_LOCAL_STRUCTURE.load(Relaxed);
+    if pending_rebuild {
+        text.push_str(" Updating...");
     }
     text
 }
 
+#[cfg(test)]
 fn scale_name(scale: f32) -> String {
     format!("{:.0}% resolution", scale.min(1.0) * 100.0)
 }
@@ -371,17 +543,18 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT, store: bool, sample: bool)
                 && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0))
 }
 
-fn fits_budget(memory: Option<[u64; 4]>, size: [u32; 2], work: [u32; 2]) -> bool {
-    // Lower bound for the two proxy-sized textures and full-size resolve.
-    // NGX can still refuse creation if its own allocations do not fit.
+fn fits_budget(memory: Option<[u64; 4]>, size: [u32; 2], work: [u32; 2], passes: u32) -> bool {
+    // Lower bound for the proxy-sized textures (2 for 1 pass, 3 for multi-pass ping-pong)
+    // and full-size resolve. NGX can still refuse creation if its own allocations do not fit.
     let Some([budget, used, ..]) = memory else {
         return false;
     };
     let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+    let work_bytes = if passes > 1 { 12 } else { 8 };
     budget.saturating_sub(used)
         >= pixels(size)
             .saturating_mul(4)
-            .saturating_add(pixels(work).saturating_mul(8))
+            .saturating_add(pixels(work).saturating_mul(work_bytes))
 }
 
 fn fresh_dispatch(serial: u64, last: u64) -> bool {
@@ -424,21 +597,24 @@ struct Feature {
     fresh: bool,
 }
 
-/// Our three textures: the proxy the model is shown and what it gives,
-/// at its working size, and the resolved picture at the picture's.
+/// Our textures: the proxy the model is shown, what it gives (plus an optional
+/// ping-pong target for multi-pass chaining) at its working size, and the
+/// resolved picture at the picture's size.
 struct Textures {
     proxy: ID3D12Resource,
     model: ID3D12Resource,
+    ping: Option<ID3D12Resource>,
     resolved: Arc<HostTexture>,
 }
 
-/// What the textures and the feature are made for: made again when any of
+/// What the textures and the feature(s) are made for: made again when any of
 /// it changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Made {
     size: [u32; 2],
     work: [u32; 2],
     picture: Picture,
+    passes: u32,
 }
 
 /// Our compute passes (`nr/shader.hlsl`): the root signature, the
@@ -468,7 +644,8 @@ struct Constants {
     work: [u32; 2],
     white: f32,
     max_ratio: f32,
-    pad: [f32; 2],
+    mix: f32,
+    pad: f32,
 }
 
 const CONSTANT_WORDS: u32 = (size_of::<Constants>() / 4) as u32;
@@ -708,17 +885,21 @@ struct State {
     lists: Vec<OwnList>,
     /// What the textures and the feature are made for.
     made_for: Option<Made>,
+    /// Creation-time model parameters the active feature was built with
+    /// (`preset`, `local_structure.to_bits()`).
+    feature_cfg_for: Option<(u32, u32)>,
     /// Our passes, made at the first frame.
     pass: Option<Pass>,
     textures: Option<Textures>,
     session: Option<Arc<runtime::Backend>>,
-    feature: Option<Feature>,
+    features: Vec<Feature>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn Any + Send>)>,
     /// The dispatch whose inputs were last evaluated with.
     last_serial: u64,
     epoch: u64,
     resolution: Resolution,
+    feature_cfg: Debounced<(u32, u32)>,
     timer: Option<timing::Timer>,
     /// The last present was not evaluated: the model's history is not of
     /// the frame before this one.
@@ -754,14 +935,16 @@ impl State {
             sent: 0,
             lists: Vec::new(),
             made_for: None,
+            feature_cfg_for: None,
             pass: None,
             textures: None,
             session: None,
-            feature: None,
+            features: Vec::new(),
             retiring: Vec::new(),
             last_serial: 0,
             epoch: epoch(),
             resolution: Resolution::new(scale()),
+            feature_cfg: Debounced::new((preset(), local_structure().to_bits())),
             timer: timing::Timer::new(host),
             gap: true,
             failures: 0,
@@ -788,15 +971,21 @@ impl State {
         self.retiring.push((self.sent, thing));
     }
 
-    /// The feature and the textures, kept until no list names them.
+    /// The feature(s) and the textures, kept until no list names them.
     fn retire_made(&mut self) {
-        if let Some(feature) = self.feature.take() {
-            self.retire(Box::new(feature));
-        }
+        self.retire_features();
         if let Some(textures) = self.textures.take() {
             self.retire(Box::new(textures));
         }
         self.made_for = None;
+    }
+
+    /// Only the NGX feature(s), kept until no list names them (textures stay reusable).
+    fn retire_features(&mut self) {
+        for feature in std::mem::take(&mut self.features) {
+            self.retire(Box::new(feature));
+        }
+        self.feature_cfg_for = None;
         self.gap = true;
     }
 
@@ -957,7 +1146,6 @@ fn configure_creation(map: &Map, [width, height]: [u32; 2], tuning: &Tuning) {
 
 /// What one evaluation is given.
 struct Frame<'a> {
-    textures: &'a Textures,
     inputs: &'a crate::dlssfg::NrInputs,
     size: [u32; 2],
     reset: bool,
@@ -965,17 +1153,22 @@ struct Frame<'a> {
 
 /// What the model reads at an evaluation: the frame's resources, the part
 /// of each it uses, and how its guides are encoded.
-fn set_evaluation(map: &Map, frame: &Frame, tuning: &Tuning) {
+fn set_evaluation(
+    map: &Map,
+    frame: &Frame,
+    color_in: &ID3D12Resource,
+    color_out: &ID3D12Resource,
+    tuning: &Tuning,
+) {
     let Frame {
-        textures,
         inputs,
         size,
         reset,
     } = frame;
-    map.set_resource(c"DLSSNR.Color", textures.proxy.as_raw());
+    map.set_resource(c"DLSSNR.Color", color_in.as_raw());
     map.set_resource(c"DLSSNR.Depth", inputs.depth.as_raw());
     map.set_resource(c"DLSSNR.MVec", inputs.vectors.as_raw());
-    map.set_resource(c"DLSSNR.Output", textures.model.as_raw());
+    map.set_resource(c"DLSSNR.Output", color_out.as_raw());
     map.set_u32(c"DLSSNR.Enabled", 1);
     map.set_u32(c"DLSSNR.Width", size[0]);
     map.set_u32(c"DLSSNR.Height", size[1]);
@@ -1081,7 +1274,11 @@ pub(crate) fn present(
     evaluate(host, shown, size, format, &mut guard, &mut enhanced);
     NEEDS_CLEANUP.store(true, Relaxed);
     let applied = if enhanced.is_some() {
-        guard.as_ref().map_or(0, |s| s.resolution.applied.to_bits())
+        guard.as_ref().map_or(0, |s| {
+            ACTIVE_PRESET.store(s.feature_cfg.applied.0, Relaxed);
+            ACTIVE_LOCAL_STRUCTURE.store(s.feature_cfg.applied.1, Relaxed);
+            s.resolution.applied.to_bits()
+        })
     } else {
         0
     };
@@ -1137,7 +1334,11 @@ fn evaluate(
         s.epoch = current;
         s.gap = true;
     }
-    let applied = s.resolution.update(scale(), Instant::now());
+    let now = Instant::now();
+    let applied = s.resolution.update(scale(), now);
+    let applied_cfg = s
+        .feature_cfg
+        .update((preset(), local_structure().to_bits()), now);
     let aside = |s: &mut State, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
         s.gap = true;
@@ -1175,19 +1376,27 @@ fn evaluate(
             Err(why) => return give_up(why),
         }
     }
-    let tuning = Tuning::DEFAULT;
+    let tuning = tuning_for(applied_cfg.0, f32::from_bits(applied_cfg.1));
+    let desired_passes = passes();
     let work = work_size(size, applied);
     let made = Made {
         size,
         work,
         picture: kind,
+        passes: desired_passes,
     };
     if s.made_for != Some(made) {
-        // Another picture or working size: the feature and the textures
-        // are made again.
-        s.retire_made();
-        s.reap();
-        if !fits_budget(host.video_memory(), size, work) {
+        // Another picture, working size, or pass count: retire the old
+        // feature(s) and textures first, and wait until the GPU has released
+        // them before allocating replacements to avoid a temporary 2x VRAM spike.
+        if s.made_for.is_some() || !s.features.is_empty() || s.textures.is_some() {
+            s.retire_made();
+        }
+        if s.reap() < s.sent {
+            s.gap = true;
+            return;
+        }
+        if !fits_budget(host.video_memory(), size, work, desired_passes) {
             return give_up("Insufficient local GPU memory for Neural Rendering".to_owned());
         }
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -1195,6 +1404,11 @@ fn evaluate(
             Ok::<_, String>(Textures {
                 proxy: texture(host, work, PROXY_FORMAT, uav, PROXY_REST)?,
                 model: texture(host, work, PROXY_FORMAT, uav, OUTPUT_REST)?,
+                ping: if desired_passes > 1 {
+                    Some(texture(host, work, PROXY_FORMAT, uav, OUTPUT_REST)?)
+                } else {
+                    None
+                },
                 resolved: Arc::new(HostTexture::own(
                     texture(host, size, kind.store, uav, D3D12_RESOURCE_STATE_COMMON)?,
                     D3D12_RESOURCE_STATE_COMMON.0 as u32,
@@ -1208,8 +1422,16 @@ fn evaluate(
             }
             Err(why) => return give_up(why),
         }
+    } else if !s.features.is_empty() && s.feature_cfg_for != Some(applied_cfg) {
+        // Preset or local structure changed: retire old NGX feature(s) and wait
+        // for the GPU fence before recreating while reusing existing textures.
+        s.retire_features();
+        if s.reap() < s.sent {
+            s.gap = true;
+            return;
+        }
     }
-    if s.feature.is_none() {
+    if s.features.len() < desired_passes as usize {
         // Made on a list of its own: it is evaluated only once that list
         // has run, so this frame is shown as it is.
         if s.session.is_none() {
@@ -1246,15 +1468,20 @@ fn evaluate(
             });
         }
         FEATURES.fetch_add(1, Relaxed);
+        let pass_num = s.features.len() + 1;
         tracing::info!(
             picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
             model = format_args!("{}x{}", work[0], work[1]),
+            pass = format_args!("{pass_num}/{desired_passes}"),
             hdr10 = kind.hdr,
             ?tuning,
             "DLSS neural rendering: feature made (experimental; evaluated from the next frame with depth and motion \
              vectors on)"
         );
-        s.feature = Some(feature);
+        s.features.push(feature);
+        if s.features.len() == desired_passes as usize {
+            s.feature_cfg_for = Some(applied_cfg);
+        }
         s.gap = true;
         return;
     }
@@ -1265,11 +1492,11 @@ fn evaluate(
         // lists before it, which has not run yet.
         return aside(s, &BUSY);
     }
-    let (Some(feature), Some(textures)) = (s.feature.as_ref(), s.textures.as_ref()) else {
+    let Some(textures) = s.textures.as_ref() else {
         return;
     };
-    if feature.made_at > finished {
-        // The list that makes the feature has not run yet.
+    if s.features.is_empty() || s.features.iter().any(|f| f.made_at > finished) {
+        // A list that makes one of the features has not run yet.
         s.gap = true;
         return;
     }
@@ -1277,17 +1504,18 @@ fn evaluate(
     let textures = Textures {
         proxy: textures.proxy.clone(),
         model: textures.model.clone(),
+        ping: textures.ping.clone(),
         resolved: textures.resolved.clone(),
     };
     let Some(pass) = s.pass.clone() else {
         return;
     };
-    let inner = feature.inner.clone();
+    let inners: Vec<Arc<runtime::Feature>> = s.features.iter().map(|f| f.inner.clone()).collect();
+    let any_fresh = s.features.iter().any(|f| f.fresh);
     let frame = Frame {
-        textures: &textures,
         inputs: &inputs,
         size: work,
-        reset: inputs.reset || feature.fresh || s.gap,
+        reset: inputs.reset || any_fresh || s.gap,
     };
     let constants = Constants {
         mode: 0,
@@ -1298,7 +1526,8 @@ fn evaluate(
         work,
         white: crate::hdr::scene_paper_white(),
         max_ratio: MAX_RATIO,
-        pad: [0.0; 2],
+        mix: strength(),
+        pad: 0.0,
     };
     // Each frame's descriptors in a slot of the ring of its own.
     let slot = (next % u64::from(VIEW_RING)) as u32 * VIEWS_PER_FRAME;
@@ -1341,7 +1570,36 @@ fn evaluate(
         if let Some(t) = sample {
             t.mark(list, 1);
         }
-        let evaluated = inner.evaluate(list, |map| set_evaluation(map, &frame, &tuning));
+        let mut evaluated = inners[0].evaluate(list, |map| {
+            set_evaluation(map, &frame, proxy, model, &tuning)
+        });
+        let mut final_out = model;
+        if succeeded(evaluated) && inners.len() > 1 {
+            if let Some(ping) = textures.ping.as_ref() {
+                for (i, inner) in inners.iter().enumerate().skip(1) {
+                    let (src_tex, dst_tex) = if i % 2 == 1 {
+                        (model, ping)
+                    } else {
+                        (ping, model)
+                    };
+                    // SAFETY: src_tex rests in OUTPUT_REST; transition to PROXY_REST for NGX
+                    // input and restore to OUTPUT_REST immediately after.
+                    unsafe {
+                        list.ResourceBarrier(&[transition(src_tex, OUTPUT_REST, PROXY_REST)]);
+                    }
+                    evaluated = inner.evaluate(list, |map| {
+                        set_evaluation(map, &frame, src_tex, dst_tex, &tuning)
+                    });
+                    unsafe {
+                        list.ResourceBarrier(&[transition(src_tex, PROXY_REST, OUTPUT_REST)]);
+                    }
+                    if !succeeded(evaluated) {
+                        break;
+                    }
+                    final_out = dst_tex;
+                }
+            }
+        }
         if let Some(t) = sample {
             t.mark(list, 2);
         }
@@ -1353,7 +1611,7 @@ fn evaluate(
             if ok {
                 let read_back = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 list.ResourceBarrier(&[
-                    transition(model, OUTPUT_REST, read_back),
+                    transition(final_out, OUTPUT_REST, read_back),
                     transition(resolved, D3D12_RESOURCE_STATE_COMMON, OUTPUT_REST),
                 ]);
                 pass.dispatch(
@@ -1362,7 +1620,7 @@ fn evaluate(
                     [
                         picture_view,
                         Some((proxy, PROXY_FORMAT)),
-                        Some((model, PROXY_FORMAT)),
+                        Some((final_out, PROXY_FORMAT)),
                     ],
                     (resolved, kind.store),
                     &Constants {
@@ -1372,7 +1630,7 @@ fn evaluate(
                     size,
                 );
                 list.ResourceBarrier(&[
-                    transition(model, read_back, OUTPUT_REST),
+                    transition(final_out, read_back, OUTPUT_REST),
                     transition(resolved, OUTPUT_REST, D3D12_RESOURCE_STATE_COMMON),
                 ]);
             }
@@ -1395,7 +1653,7 @@ fn evaluate(
             EVALUATED.fetch_add(1, Relaxed);
             s.failures = 0;
             s.gap = false;
-            if let Some(feature) = s.feature.as_mut() {
+            for feature in &mut s.features {
                 feature.fresh = false;
             }
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1513,9 +1771,10 @@ mod tests {
         }
         desc.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
         assert!(!valid_surface(&desc, size, PROXY_FORMAT, kind));
-        assert!(!fits_budget(None, size, size));
-        assert!(!fits_budget(Some([4, 8, 0, 0]), size, size));
-        assert!(fits_budget(Some([1 << 30, 0, 0, 0]), size, size));
+        assert!(!fits_budget(None, size, size, 1));
+        assert!(!fits_budget(Some([4, 8, 0, 0]), size, size, 1));
+        assert!(fits_budget(Some([1 << 30, 0, 0, 0]), size, size, 1));
+        assert!(fits_budget(Some([1 << 30, 0, 0, 0]), size, size, 2));
     }
 
     #[test]
@@ -1627,6 +1886,42 @@ mod tests {
         assert_eq!(scale_name(0.75), "75% resolution");
         assert_eq!(scale_name(0.5), "50% resolution");
         assert_eq!(scale_name(0.25), "25% resolution");
+        assert_eq!(style_name(STYLE_STANDARD), "standard");
+        assert_eq!(style_name(STYLE_NATURAL), "natural");
+        assert_eq!(style_name(STYLE_CINEMATIC), "cinematic");
+        assert_eq!(preset_name(PRESET_AUTO), "auto");
+        assert_eq!(preset_name(PRESET_A), "A");
+        assert_eq!(preset_name(PRESET_B), "B");
+    }
+
+    #[test]
+    fn tuning_defaults_and_snapping_behave_predictably() {
+        assert_eq!(style(), STYLE_NATURAL);
+        assert_eq!(preset(), PRESET_AUTO);
+        assert_eq!(strength(), 1.0);
+        assert_eq!(local_structure(), 1.0);
+        ask_style(Some(f64::from(STYLE_STANDARD)));
+        assert_eq!(style(), STYLE_STANDARD);
+        ask_style(Some(f64::from(STYLE_CINEMATIC)));
+        assert_eq!(style(), STYLE_CINEMATIC);
+        ask_style(None);
+        assert_eq!(style(), STYLE_NATURAL);
+        ask_preset(Some(PRESET_B));
+        assert_eq!(preset(), PRESET_B);
+        ask_preset(Some(PRESET_A));
+        assert_eq!(preset(), PRESET_A);
+        ask_preset(None);
+        assert_eq!(preset(), PRESET_AUTO);
+        ask_strength(Some(0.62));
+        assert_eq!(strength(), 0.6);
+        ask_strength(Some(f64::NAN));
+        assert_eq!(strength(), 1.0);
+        let t = Instant::now();
+        let mut cfg = Debounced::new((PRESET_AUTO, 1.0_f32.to_bits()));
+        let target = (PRESET_B, 0.5_f32.to_bits());
+        assert_eq!(cfg.update(target, t), (PRESET_AUTO, 1.0_f32.to_bits()));
+        assert_eq!(cfg.update(target, t + Duration::from_millis(249)), (PRESET_AUTO, 1.0_f32.to_bits()));
+        assert_eq!(cfg.update(target, t + Duration::from_millis(250)), target);
     }
 
     #[test]
@@ -1675,5 +1970,62 @@ mod tests {
         ask(None);
         assert!(!asked());
         assert_eq!(epoch(), 0);
+    }
+
+    #[test]
+    fn tuning_sliders_clamp_and_reset_to_defaults() {
+        assert_eq!(current_tuning(), Tuning::DEFAULT);
+        ask_style(Some(2.0));
+        ask_intensity(Some(0.8));
+        ask_local_structure(Some(2.5));
+        ask_local_tone(Some(-0.4));
+        ask_skin_structure(Some(0.6));
+        ask_auto_mask(Some(false));
+        assert_eq!(
+            current_tuning(),
+            Tuning {
+                style: 2,
+                intensity: 0.8,
+                local_structure: 1.5,
+                local_tone: 0.0,
+                skin_structure: 0.6,
+                auto_mask: false,
+                ..Tuning::DEFAULT
+            }
+        );
+        ask_style(Some(9.0));
+        assert_eq!(current_tuning().style, 2);
+        ask_style(None);
+        ask_intensity(Some(f64::NAN));
+        ask_local_structure(None);
+        ask_local_tone(Some(0.4));
+        ask_skin_structure(Some(-1.0));
+        ask_auto_mask(None);
+        assert_eq!(
+            current_tuning(),
+            Tuning {
+                local_tone: 0.4,
+                ..Tuning::DEFAULT
+            }
+        );
+        ask_local_tone(None);
+        assert_eq!(current_tuning(), Tuning::DEFAULT);
+    }
+
+    #[test]
+    fn passes_clamps_between_one_and_three() {
+        assert_eq!(passes(), 1);
+        ask_passes(Some(2.0));
+        assert_eq!(passes(), 2);
+        ask_passes(Some(3.0));
+        assert_eq!(passes(), 3);
+        ask_passes(Some(9.0));
+        assert_eq!(passes(), 3);
+        ask_passes(Some(0.0));
+        assert_eq!(passes(), 1);
+        ask_passes(Some(f64::NAN));
+        assert_eq!(passes(), 1);
+        ask_passes(None);
+        assert_eq!(passes(), 1);
     }
 }

@@ -1,0 +1,41 @@
+name: Build DLSS5 NR Test
+
+on:
+  push:
+    branches:
+      - dlss5-nr-2531-2940
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - name: Run NR unit tests
+        run: |
+          cargo test --locked --lib -p larp-game -p larp-gpu -- nr::
+          cargo test --locked --lib -p larp-hle -- settings::menu::tests::neural_rendering
+      - name: Build release executables
+        run: .\scripts\build-release.ps1 -SkipInstaller
+      - name: Upload built executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-dlss5-nr-test
+          path: |
+            dist/vodka-win64/vodka.exe
+            dist/vodka-win64/vodka-launcher.exe
+          if-no-files-found: error
