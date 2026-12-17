@@ -1121,6 +1121,7 @@ impl Presenter {
         memory: Option<crate::cardmem::Figures>,
         size: [u32; 2],
         work: [u32; 2],
+        passes: u32,
     ) -> bool {
         let bad = pressured(level, memory);
         if bad {
@@ -1129,7 +1130,7 @@ impl Presenter {
         let Some(recovery) = &mut self.recovery else {
             return false;
         };
-        let good = !bad && self.state.is_none() && fits_budget(memory, size, work);
+        let good = !bad && self.state.is_none() && fits_budget(memory, size, work, passes);
         if recovery.observe(frame, good) {
             self.recovery = None;
             return false;
@@ -1504,6 +1505,7 @@ pub(crate) fn present(
         crate::cardmem::figures(),
         size,
         work_size(size, scale()),
+        passes(),
     ) {
         pause(MEMORY);
         presenter.stop();
@@ -2146,30 +2148,30 @@ mod tests {
         let size = [128, 128];
         let need = 128 * 128 * 12;
         let fit = figures(need + 1, 1);
-        assert!(!p.memory_blocked(0, 2, None, size, size));
-        assert!(!p.memory_blocked(0, 2, figures(1, 1), size, size));
-        assert!(p.memory_blocked(0, 2, figures(1, 2), size, size));
+        assert!(!p.memory_blocked(0, 2, None, size, size, 1));
+        assert!(!p.memory_blocked(0, 2, figures(1, 1), size, size, 1));
+        assert!(p.memory_blocked(0, 2, figures(1, 2), size, size, 1));
         for level in [3, 4] {
-            assert!(p.memory_blocked(0, level, fit, size, size));
+            assert!(p.memory_blocked(0, level, fit, size, size, 1));
         }
         for frame in 1..=299 {
-            assert!(p.memory_blocked(frame, 2, fit, size, size));
-            assert!(p.memory_blocked(frame, 2, fit, size, size));
+            assert!(p.memory_blocked(frame, 2, fit, size, size, 1));
+            assert!(p.memory_blocked(frame, 2, fit, size, size, 1));
         }
         assert_eq!(p.recovery.as_ref().unwrap().good, 299);
-        assert!(p.memory_blocked(299, 3, fit, size, size));
-        assert!(p.memory_blocked(299, 2, fit, size, size));
+        assert!(p.memory_blocked(299, 3, fit, size, size, 1));
+        assert!(p.memory_blocked(299, 2, fit, size, size, 1));
         assert_eq!(p.recovery.as_ref().unwrap().good, 0);
         for bad in [None, figures(0, 0), figures(1, 1), figures(need, 1)] {
-            assert!(p.memory_blocked(300, 2, bad, size, size));
+            assert!(p.memory_blocked(300, 2, bad, size, size, 1));
         }
-        assert!(p.memory_blocked(301, 2, fit, size, size));
-        assert!(p.memory_blocked(302, 2, fit, [256, 128], size));
+        assert!(p.memory_blocked(301, 2, fit, size, size, 1));
+        assert!(p.memory_blocked(302, 2, fit, [256, 128], size, 1));
         assert_eq!(p.recovery.as_ref().unwrap().good, 0);
         for frame in 303..602 {
-            assert!(p.memory_blocked(frame, 2, fit, size, size));
+            assert!(p.memory_blocked(frame, 2, fit, size, size, 1));
         }
-        assert!(!p.memory_blocked(602, 2, fit, size, size));
+        assert!(!p.memory_blocked(602, 2, fit, size, size, 1));
         assert!(p.recovery.is_none());
     }
 
@@ -2236,6 +2238,7 @@ mod tests {
         assert!(!fits_budget(figures(4, 8), size, size, 1));
         assert!(fits_budget(figures(1 << 30, 0), size, size, 1));
         assert!(fits_budget(figures(1 << 30, 0), size, size, 2));
+    }
 
     #[test]
     fn pictures_are_taken_in_8_or_10_bits_and_hdr10_in_10() {

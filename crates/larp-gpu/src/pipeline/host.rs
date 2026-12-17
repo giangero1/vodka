@@ -2048,7 +2048,7 @@ impl HostPipeline {
         if !depth_bounds && desc.NumRenderTargets == 1
             && desc.RTVFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT
             && let Some(ps) = bound.last_mut()
-            && let Some(bytes) = super::mirror::bytecode(ps)
+            && let Some(bytes) = crate::pipeline::mirror::bytecode(ps)
         {
             desc.PS = D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
